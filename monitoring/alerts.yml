@@ -1,0 +1,83 @@
+# Alertes du pipeline météo. Visibles dans Prometheus : http://localhost:9090/alerts
+# Le pipeline tourne une fois par jour (@daily), d'où des seuils exprimés en heures.
+groups:
+  - name: weather_pipeline
+    rules:
+
+      # --- Erreurs / disponibilité ---
+      - alert: WeatherTaskFailed
+        expr: weather_task_success == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "La tâche {{ $labels.task }} a échoué"
+          description: "Dernière exécution de la tâche {{ $labels.task }} en échec (success = 0)."
+
+      - alert: WeatherDownloadStationsFailed
+        expr: weather_download_stations_failed > 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value }} station(s) NOAA non téléchargée(s)"
+
+      - alert: WeatherDownloadMostlyFailed
+        expr: weather_download_stations_failed / (weather_download_stations_failed + weather_download_stations_success) > 0.5
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Plus de la moitié des stations NOAA n'ont pas pu être téléchargées"
+
+      - alert: WeatherPushgatewayDown
+        expr: up{job="pushgateway"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Le Pushgateway est injoignable : plus aucune métrique du pipeline"
+
+      # --- Fraîcheur ---
+      - alert: WeatherPipelineStale
+        expr: time() - weather_task_last_run_timestamp_seconds{task="load"} > 36 * 3600
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "Aucun chargement réussi depuis plus de 36 h"
+
+      - alert: WeatherPipelineNeverRan
+        expr: absent(weather_task_last_run_timestamp_seconds{task="load"})
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Aucune métrique de chargement reçue : le pipeline n'a jamais tourné ou les métriques sont perdues"
+
+      # --- Durée ---
+      - alert: WeatherTaskSlow
+        expr: |
+          (weather_task_duration_seconds{task="download"} > 180)
+          or
+          (weather_task_duration_seconds{task!="download"} > 30)
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "La tâche {{ $labels.task }} est lente ({{ $value | humanizeDuration }})"
+
+      # --- Volumes et qualité ---
+      - alert: WeatherNoRowsLoaded
+        expr: weather_rows_loaded == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Le chargement n'a écrit aucune ligne"
+
+      - alert: WeatherVolumeDrop
+        expr: weather_rows_extracted < 0.5 * avg_over_time(weather_rows_extracted[7d])
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Le volume extrait a chuté de plus de 50 % par rapport à la moyenne de 7 jours"
+
+      - alert: WeatherHighRejectionRate
+        expr: weather_rows_rejected / weather_rows_relevant > 0.02
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "Plus de 2 % des lignes utiles sont rejetées ({{ $value | humanizePercentage }})"

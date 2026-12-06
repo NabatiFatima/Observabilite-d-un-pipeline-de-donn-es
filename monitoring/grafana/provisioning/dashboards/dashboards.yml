@@ -1,0 +1,11 @@
+apiVersion: 1
+providers:
+  - name: projet42
+    orgId: 1
+    folder: "Projet 42"
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /etc/grafana/dashboards

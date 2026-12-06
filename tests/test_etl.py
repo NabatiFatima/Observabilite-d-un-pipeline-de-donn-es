@@ -1,57 +1,131 @@
-import sys, pathlib
+import pathlib
+import sys
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
+
 import pandas as pd
-from etl import transform, RAW_COLS
+from prometheus_client import generate_latest
+
+import etl
+import metrics
+import tasks
+
+COLS = etl.COLUMNS
+CASA = "MO000060156"  # Nouasseur -> ville Casablanca
+
 
 def _raw(rows):
-    return pd.DataFrame(rows, columns=RAW_COLS).astype(str).replace("nan", "")
-
-def test_conversion_et_rejets():
-    raw = _raw([
-        ["S", "20200101", "TMAX", "200", "", "", "W", ""],   # 20.0 °C
-        ["S", "20200101", "TMIN", "100", "", "", "W", ""],   # 10.0 °C
-        ["S", "20200102", "TMAX", "-9999", "", "", "W", ""], # manquant
-        ["S", "20200103", "TMAX", "250", "", "G", "W", ""],  # flag qualité
-        ["S", "20200101", "TMAX", "200", "", "", "W", ""],   # doublon
-        ["S", "20200104", "TMAX", "9000", "", "", "W", ""],  # aberration (900 °C)
-    ])
-    clean, st = transform(raw)
-    assert st["rows_missing"] == 1
-    assert st["rows_quality_flag"] == 1
-    assert st["rows_duplicates"] == 1
-    assert st["values_outliers"] == 1
-    row = clean[clean["date"] == "2020-01-01"].iloc[0]
-    assert row["tmax_c"] == 20.0 and row["tmin_c"] == 10.0 and row["tavg_c"] == 15.0
+    return pd.DataFrame(rows, columns=COLS, dtype=str).fillna("")
 
 
-def test_chaine_de_taches(tmp_path, monkeypatch):
-    """Plusieurs stations : extract -> transform -> load via fichiers intermédiaires."""
-    import tasks, etl
-    from prepare_dataset import make_synthetic
-    stations = {"AAA": "Ville", "BBB": "Ville"}  # même nom, codes différents
-    for st in stations:
-        make_synthetic(st, tmp_path / "raw" / f"{st}.csv.gz")
-    monkeypatch.setattr(etl, "STATIONS", stations)
-    monkeypatch.setattr(etl, "RAW_DIR", tmp_path / "raw")
-    monkeypatch.setattr(etl, "PROCESSED_DIR", tmp_path / "out")
-    monkeypatch.setattr(tasks, "STAGING", tmp_path / "stg")
-    monkeypatch.setattr(tasks, "EXTRACTED", tmp_path / "stg" / "e.csv.gz")
-    monkeypatch.setattr(tasks, "TRANSFORMED", tmp_path / "stg" / "t.csv")
-    monkeypatch.setattr(tasks, "STATS_FILE", tmp_path / "stg" / "s.json")
-    assert tasks.task_extract() > 0
-    stats = tasks.task_transform()
-    assert set(stats["rows_per_station"]) == {"AAA", "BBB"}
-    assert stats["rows_out"] > 4000
-    assert pathlib.Path(tasks.task_load()).exists()
-    out = pd.read_csv(tmp_path / "out" / "weather_clean.csv")
-    assert {"station", "station_name", "city"} <= set(out.columns)
+RAW_ROWS = [
+    [CASA, "20200101", "TMAX", "200", "", "", "W", ""],     # 20.0 °C
+    [CASA, "20200101", "TMIN", "100", "", "", "W", ""],     # 10.0 °C
+    [CASA, "20200102", "TMAX", "-9999", "", "", "W", ""],   # valeur manquante
+    [CASA, "20200103", "TMAX", "250", "", "G", "W", ""],    # flag qualité NOAA
+    [CASA, "20200101", "TMAX", "200", "", "", "W", ""],     # doublon
+    [CASA, "20200104", "TMAX", "9000", "", "", "W", ""],    # 900 °C : aberrant
+    [CASA, "20200101", "WSFG", "50", "", "", "W", ""],      # élément ignoré (vent)
+]
 
 
-def test_parse_stations_maroc():
-    from build_stations import parse_stations
-    lines = [
-        "MOE00147754  35.1800   -3.8500   27.0    AL HOCEIMA                                  ",
-        "MOM00060135  34.0510   -6.7520   84.1    SALE                                   60135",
-        "USW00094728  40.7789  -73.9692   39.6 NY NEW YORK CNTRL PK TWR                     72506",
-    ]
-    assert parse_stations(lines) == {"MOE00147754": "Al Hoceima", "MOM00060135": "Sale"}
+def test_transform_stats_et_conversion():
+    clean, st = etl.transform(_raw(RAW_ROWS))
+    assert st["input_rows"] == 7
+    assert st["invalid_elements"] == 1
+    assert st["quality_rejected"] == 1
+    assert st["missing_values"] == 1
+    assert st["out_of_range"] == 1
+    assert st["duplicates"] == 1
+    row = clean.iloc[0]
+    assert row["TMAX"] == 20.0 and row["TMIN"] == 10.0
+
+
+def test_transform_ajoute_ville():
+    clean, _ = etl.transform(_raw(RAW_ROWS))
+    assert {"station", "station_name", "city"} <= set(clean.columns)
+    assert clean.iloc[0]["city"] == "Casablanca"
+
+
+def _setup_staging(tmp_path, monkeypatch):
+    stg = tmp_path / "stg"
+    stg.mkdir()
+    _raw(RAW_ROWS).to_csv(stg / "e.csv.gz", index=False, compression="gzip")
+    monkeypatch.setattr(tasks, "STAGING_DIR", stg)
+    monkeypatch.setattr(tasks, "EXTRACTED_FILE", stg / "e.csv.gz")
+    monkeypatch.setattr(tasks, "TRANSFORMED_FILE", stg / "t.csv")
+    monkeypatch.setattr(tasks, "STATS_FILE", stg / "s.json")
+
+
+def test_metriques_transform(tmp_path, monkeypatch):
+    _setup_staging(tmp_path, monkeypatch)
+    sent = {}
+    monkeypatch.setattr(
+        tasks, "publish_task_metrics",
+        lambda **kw: sent.update(kw),
+    )
+    tasks.task_transform()
+    extra = sent["extra_metrics"]
+    assert sent["success"] is True
+    # rejetées = qualité 1 + manquante 1 + aberrante 1 + doublon 1 ; le vent n'est pas compté
+    assert extra["weather_rows_rejected"] == 4
+    assert extra["weather_rows_relevant"] == 6
+    assert extra["weather_station_rows"] == {CASA: 1}
+    assert extra["weather_station_last_observation_timestamp_seconds"][CASA] == 1577836800.0
+
+
+def test_tache_en_echec_publie_success_0(monkeypatch):
+    sent = {}
+    monkeypatch.setattr(tasks, "publish_task_metrics", lambda **kw: sent.update(kw))
+
+    @tasks.monitor_task("extract")
+    def boom():
+        raise ValueError("panne simulée")
+
+    try:
+        boom()
+    except ValueError:
+        pass
+    assert sent["success"] is False and sent["task_name"] == "extract"
+
+
+def test_publication_metriques_format(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(
+        metrics, "push_to_gateway",
+        lambda url, job, grouping_key, registry, timeout: captured.update(
+            job=job, key=grouping_key, text=generate_latest(registry).decode()),
+    )
+    metrics.publish_task_metrics(
+        "transform", 1.5, True,
+        {"weather_rows_rejected": 4, "weather_station_rows": {"A": 10, "B": 20}},
+    )
+    assert captured["job"] == "weather_pipeline" and captured["key"] == {"task": "transform"}
+    assert "weather_task_success 1.0" in captured["text"]
+    assert "weather_rows_rejected 4.0" in captured["text"]
+    assert 'weather_station_rows{station="B"} 20.0' in captured["text"]
+
+
+def test_panne_pushgateway_ne_casse_pas_le_pipeline(monkeypatch):
+    def refuse(*a, **k):
+        raise ConnectionError("pushgateway injoignable")
+    monkeypatch.setattr(metrics, "push_to_gateway", refuse)
+    metrics.publish_task_metrics("load", 0.5, True, {"weather_rows_loaded": 1})  # ne lève pas
+
+
+def test_download_force_le_retelechargement_et_publie_echec(tmp_path, monkeypatch):
+    """Réseau coupé : la tâche échoue, publie success=0 et garde les anciens fichiers."""
+    calls, sent = [], {}
+    def fake_download(station, dest, force=False):
+        calls.append(force)
+        raise ConnectionError("réseau coupé")
+    monkeypatch.setattr(tasks, "download_noaa", fake_download)
+    monkeypatch.setattr(tasks, "RAW_DIR", tmp_path)
+    monkeypatch.setattr(tasks, "STATIONS", {"MO000060156": "NOUASSEUR"})
+    monkeypatch.setattr(tasks, "publish_task_metrics", lambda **kw: sent.update(kw))
+    try:
+        tasks.task_download()
+    except RuntimeError:
+        pass
+    assert calls == [True]                 # force=True
+    assert sent["success"] is False and sent["task_name"] == "download"

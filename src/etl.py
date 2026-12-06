@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from config import RAW_DIR, PROCESSED_DIR
+from config import CITIES, PROCESSED_DIR, RAW_DIR, STATIONS
 
 logger = logging.getLogger(__name__)
 
@@ -116,7 +116,8 @@ def transform(raw: pd.DataFrame):
     stats["quality_rejected"] = int(before - len(df))
 
     # 5. Convertir les valeurs numériques.
-    df["value"] = pd.to_numeric(df["value"], errors="coerce")
+    # float64 obligatoire : la division par 10 plus bas échoue sur des entiers (pandas 3)
+    df["value"] = pd.to_numeric(df["value"], errors="coerce").astype("float64")
 
     before = len(df)
     df = df.dropna(subset=["value"])
@@ -216,10 +217,17 @@ def transform(raw: pd.DataFrame):
 
     clean = clean[~invalid_pairs].copy()
 
-    # 12. Organiser les colonnes.
+    # 12. Ajouter le nom de la station et la ville, puis organiser les colonnes.
+    clean["station_name"] = clean["station"].map(STATIONS)
+    clean["city"] = (
+        clean["station"].map(CITIES).fillna(clean["station_name"].str.title())
+    )
+
     clean = clean[
         [
             "station",
+            "station_name",
+            "city",
             "date",
             "TMAX",
             "TMIN",

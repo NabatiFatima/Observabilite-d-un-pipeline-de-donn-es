@@ -1,12 +1,18 @@
 global:
   scrape_interval: 15s
+  evaluation_interval: 15s
+
+# Règles d'alerte (fichier monté par docker-compose)
+rule_files:
+  - /etc/prometheus/alerts.yml
 
 scrape_configs:
   - job_name: prometheus
     static_configs:
       - targets: ["localhost:9090"]
 
-  # Les tâches Airflow sont courtes : elles poussent leurs métriques ici (partie 4)
+  # Les tâches Airflow sont courtes : elles poussent leurs métriques au Pushgateway,
+  # et Prometheus les lit ici. honor_labels garde job="weather_pipeline" et task="...".
   - job_name: pushgateway
     honor_labels: true
     static_configs:
